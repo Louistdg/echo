@@ -25,6 +25,23 @@ import wave
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def configurer_modeles_embarques(dossier=None, environ=os.environ):
+    """Utilise moteur/modeles comme cache Hugging Face hors ligne s'il existe.
+
+    Un paquet portable apporte ses modèles Whisper : ils doivent être trouvés
+    sans dépendre du cache du profil Windows. Doit précéder tout import de
+    huggingface_hub, qui lit HF_HUB_CACHE au chargement.
+    """
+    dossier = Path(__file__).resolve().parent / "modeles" if dossier is None else Path(dossier)
+    if not dossier.is_dir():
+        return False
+    environ["HF_HUB_CACHE"] = str(dossier)
+    return True
+
+
+configurer_modeles_embarques()
 RATE = 16000
 BLOCK = 3200  # 200 ms: bounded IPC and VAD work, with a 600 ms pre-roll.
 MAX_UTTERANCE = RATE * 30
@@ -719,6 +736,17 @@ def self_test():
     import tempfile
     import unittest
 
+    class PackagingTests(unittest.TestCase):
+        def test_bundled_models_folder_becomes_the_offline_cache(self):
+            with tempfile.TemporaryDirectory() as folder:
+                models = Path(folder) / "modeles"
+                environ = {"HF_HUB_CACHE": "cache-ailleurs"}
+                self.assertFalse(configurer_modeles_embarques(models, environ))
+                self.assertEqual(environ["HF_HUB_CACHE"], "cache-ailleurs")
+                models.mkdir()
+                self.assertTrue(configurer_modeles_embarques(models, environ))
+                self.assertEqual(environ["HF_HUB_CACHE"], str(models))
+
     class StartupTests(unittest.TestCase):
         def run_main(self, fail_import=False):
             import builtins
@@ -1026,6 +1054,7 @@ def self_test():
         unittest.defaultTestLoader.loadTestsFromTestCase(SegmentTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(EngineTests),
     ])
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PackagingTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
 

@@ -69,6 +69,28 @@ fn default_python() -> String {
     "python".into()
 }
 
+/// Interpréteur réellement lancé pour le moteur vocal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePython { pub command: String, pub bundled: bool }
+
+pub fn engine_python(configured: &str) -> EnginePython { resolve_engine_python(configured, &portable_root()) }
+
+/// Un réglage générique (« python ») ou un chemin devenu absent cède la place au
+/// Python embarqué du paquet portable (moteur/python) quand il existe : le Python
+/// du PATH n'a pas forcément les bibliothèques du moteur. Un choix explicite qui
+/// existe est respecté.
+fn resolve_engine_python(configured: &str, root: &Path) -> EnginePython {
+    let value = configured.trim();
+    let bundled = root.join("moteur").join("python").join("python.exe");
+    let generic = matches!(value.to_ascii_lowercase().as_str(), "" | "python" | "python3" | "python.exe");
+    let chosen = Path::new(value);
+    let missing = chosen.is_absolute() && !chosen.is_file();
+    if (generic || missing) && bundled.is_file() {
+        return EnginePython { command: bundled.to_string_lossy().into(), bundled: true };
+    }
+    EnginePython { command: value.into(), bundled: !generic && chosen == bundled }
+}
+
 pub fn portable_root() -> PathBuf {
     ROOT.get_or_init(|| {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
@@ -499,6 +521,22 @@ mod tests {
             NativePreference::Autostart => state.autostart = cfg.autostart,
             NativePreference::AlwaysOnTop => state.always_on_top = cfg.always_on_top,
         }
+    }
+
+    #[test]
+    fn engine_python_prefers_the_bundled_runtime_over_a_generic_or_missing_choice() {
+        let r = root();
+        let bundled = r.join("moteur").join("python").join("python.exe");
+        assert_eq!(resolve_engine_python("python", &r), EnginePython { command: "python".into(), bundled: false });
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap(); fs::write(&bundled, b"").unwrap();
+        let expected = EnginePython { command: bundled.to_string_lossy().into(), bundled: true };
+        for generic in ["python", " Python3 ", "", "python.exe"] { assert_eq!(resolve_engine_python(generic, &r), expected, "{generic:?}"); }
+        assert_eq!(resolve_engine_python(&r.join("ancien/moteur/python/python.exe").to_string_lossy(), &r), expected);
+        let legacy = r.join("moteur/python/python.exe");
+        assert_eq!(resolve_engine_python(&legacy.to_string_lossy(), &r), EnginePython { command: legacy.to_string_lossy().into(), bundled: true });
+        let chosen = r.join("autre-python.exe"); fs::write(&chosen, b"").unwrap();
+        assert_eq!(resolve_engine_python(&chosen.to_string_lossy(), &r), EnginePython { command: chosen.to_string_lossy().into(), bundled: false });
+        assert_eq!(resolve_engine_python("py", &r), EnginePython { command: "py".into(), bundled: false });
     }
 
     #[test]

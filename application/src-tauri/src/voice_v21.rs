@@ -77,7 +77,7 @@ impl Default for VoiceState {
             last_sent_text: String::new(), sent_count: 0,
             inline_preview_supported: false, inline_preview_active: false,
             audio_path: None, duration_secs: 0.0, level: 0.0, progress: None,
-            engine: "cold".into(), message: "Prêt à dicter".into(),
+            engine: "cold".into(), message: "Moteur non chargé".into(),
             target_label: "Note Écho".into(), queued: 0 }
     }
 }
@@ -486,17 +486,42 @@ impl Worker {
         if let Ok(mut child) = self.child.lock() { let _ = child.kill(); let _ = child.wait(); }
     }
 }
+/// An engine that cannot even start must not keep a "cold, ready to dictate" look.
+fn engine_unavailable(runtime: &mut Runtime, error: &str) {
+    runtime.state.engine = "error".into(); runtime.last_error = Some(error.into()); runtime.state.message = error.into();
+}
+fn engine_spawned(runtime: &mut Runtime) {
+    if runtime.state.engine == "error" { runtime.state.engine = "cold".into(); }
+}
+fn preload_requested(runtime: &mut Runtime) {
+    runtime.state.engine = "loading".into(); runtime.last_error = None; runtime.state.message = "Chargement du moteur…".into();
+}
 fn ensure_worker(app: &AppHandle, python: &str) -> Result<Arc<Worker>, String> {
+    let before = WORKER_ID.load(Ordering::SeqCst);
+    let result = start_or_reuse_worker(app, python);
+    let mut runtime = RUNTIME.lock().unwrap();
+    match &result {
+        Err(error) => engine_unavailable(&mut runtime, error),
+        Ok(_) if WORKER_ID.load(Ordering::SeqCst) != before => engine_spawned(&mut runtime),
+        Ok(_) => {}
+    }
+    result
+}
+fn start_or_reuse_worker(app: &AppHandle, configured: &str) -> Result<Arc<Worker>, String> {
+    let python = workspace::engine_python(configured);
     let mut slot = WORKER.lock().map_err(|_| "Moteur verrouillé")?;
     if let Some(worker) = slot.as_ref() {
-        if worker.python == python && worker.alive.load(Ordering::SeqCst) { return Ok(worker.clone()); }
+        if worker.python == python.command && worker.alive.load(Ordering::SeqCst) { return Ok(worker.clone()); }
         worker.kill();
     }
     let script = workspace::portable_root().join("moteur").join("echo_worker.py");
     if !script.is_file() { return Err(format!("Moteur introuvable : {}", script.display())); }
-    let mut command = Command::new(python);
+    let mut command = Command::new(&python.command);
     command.arg("-u").arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .env("PYTHONIOENCODING", "utf-8").env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1");
+    // The bundled runtime carries its own libraries: keep user-wide Python settings out.
+    if python.bundled { command.env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME"); }
+    let python = python.command;
     #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
     let mut child = command.spawn().map_err(|e| format!("Impossible de lancer Python. Choisis l'interpréteur du moteur dans les réglages. ({e})"))?;
     let stdout = child.stdout.take().ok_or("Sortie du moteur absente")?;
@@ -896,7 +921,7 @@ fn worker_event(app: &AppHandle, event: Value) {
     if matches!(name, "result" | "error" | "cancelled") { CANCEL_WAIT.lock().unwrap().remove(&id); }
     match name {
         "engine" => { let mut runtime = RUNTIME.lock().unwrap(); runtime.state.engine = event["status"].as_str().unwrap_or("cold").into(); }
-        "preloaded" => { RUNTIME.lock().unwrap().state.engine = "ready".into(); }
+        "preloaded" => { let mut runtime = RUNTIME.lock().unwrap(); runtime.state.engine = "ready".into(); runtime.state.message = "Moteur prêt".into(); }
         "listening" => { let mut runtime = RUNTIME.lock().unwrap(); runtime.vad_ready = Some(id); }
         "listen_stopped" => { let mut runtime = RUNTIME.lock().unwrap(); runtime.sessions.remove(&id); if runtime.vad_ready.as_ref() == Some(&id) { runtime.vad_ready = None; } }
         "speech_start" => {
@@ -1076,9 +1101,12 @@ pub async fn voice_resolve(app: AppHandle, action: String) -> Result<VoiceState,
 #[tauri::command]
 pub async fn voice_preload(app: AppHandle) -> Result<VoiceState, String> {
     let settings = workspace::settings()?;
-    let worker = ensure_worker(&app, &settings.python)?;
-    worker.send(json!({"op":"preload","id":format!("preload-{}", uuid::Uuid::new_v4()),"model":settings.model}))?;
-    RUNTIME.lock().unwrap().state.engine = "loading".into(); publish(&app); Ok(snapshot())
+    let sent = ensure_worker(&app, &settings.python).and_then(|worker|
+        worker.send(json!({"op":"preload","id":format!("preload-{}", uuid::Uuid::new_v4()),"model":settings.model})));
+    if let Err(error) = sent {
+        engine_unavailable(&mut RUNTIME.lock().unwrap(), &error); publish(&app); return Err(error);
+    }
+    preload_requested(&mut RUNTIME.lock().unwrap()); publish(&app); Ok(snapshot())
 }
 
 fn shortcut_mode(configured:&str,key:&str)->String {
@@ -1186,6 +1214,31 @@ mod tests {
         let blocker=directory.join("not-a-directory");fs::write(&blocker,b"keep").unwrap();
         assert!(save_recovery(&blocker,&jobs,&VoiceState::default()).is_err());
         assert_eq!(jobs.len(),2);assert_eq!(jobs[0].status,"result");
+    }
+    #[test]
+    fn idle_state_does_not_claim_an_unloaded_engine_is_ready(){
+        let state=VoiceState::default();
+        assert_eq!(state.engine,"cold");
+        assert!(!state.message.to_lowercase().contains("prêt"),"{}",state.message);
+    }
+    #[test]
+    fn engine_start_failure_is_reported_until_a_new_preload_succeeds(){
+        let failure="Moteur introuvable : C:\\paquet\\moteur\\echo_worker.py";
+        let mut runtime=Runtime::default();
+        engine_unavailable(&mut runtime,failure);
+        refresh(&mut runtime);
+        assert_eq!((runtime.state.engine.as_str(),runtime.state.phase.as_str()),("error","error"));
+        assert_eq!(runtime.state.error.as_deref(),Some(failure));
+        assert_eq!(runtime.state.message,failure);
+        engine_spawned(&mut runtime);
+        assert_eq!(runtime.state.engine,"cold");
+        preload_requested(&mut runtime);
+        refresh(&mut runtime);
+        assert_eq!((runtime.state.engine.as_str(),runtime.state.phase.as_str()),("loading","idle"));
+        assert_eq!(runtime.state.error,None);
+        runtime.state.engine="ready".into();
+        engine_spawned(&mut runtime);
+        assert_eq!(runtime.state.engine,"ready","a running engine is not downgraded");
     }
     #[test]fn single_key_dictation_toggles_even_with_old_hold_preference(){assert_eq!(shortcut_mode("hold","1"),"handsfree");assert_eq!(shortcut_mode("hold","a"),"handsfree");assert_eq!(shortcut_mode("hold","Ctrl+Alt+Space"),"hold");assert_eq!(shortcut_mode("handsfree","Ctrl+Alt+Space"),"handsfree");}
     fn sample_job() -> Job {

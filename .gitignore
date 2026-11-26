@@ -34,6 +34,7 @@ playwright/.auth/
 models/
 modeles/
 modèles/
+/moteur/python/
 *.bin
 *.gguf
 *.ggml
