@@ -49,7 +49,14 @@ pub struct Settings {
     /// Écrire le brouillon provisoire directement dans le champ cible pendant la
     /// parole. Désactivé par défaut : certains éditeurs refusent son remplacement.
     pub field_preview: bool,
+    /// Boutons du petit socle en plus du micro, dans l'ordre canonique.
+    pub quick_tools: Vec<String>,
+    /// Échelle du petit socle : normal, grand ou tres-grand.
+    pub quick_size: String,
 }
+
+const QUICK_TOOLS: [&str; 4] = ["capture", "notes", "add", "settings"];
+const QUICK_SIZES: [&str; 3] = ["normal", "grand", "tres-grand"];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -58,7 +65,8 @@ impl Default for Settings {
             quick_width: 680.0, quick_height: 360.0, quick_x: None, quick_y: None, python: default_python(), model: "small".into(), language: "fr".into(),
             voice_mode: "toggle".into(), destination: "note".into(), keep_audio: false, vad_silence_ms: 850,
             input_device: None, shortcut_dictation: "Ctrl+Alt+Space".into(),
-            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false, field_preview: false }
+            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false, field_preview: false,
+            quick_tools: QUICK_TOOLS.map(String::from).to_vec(), quick_size: "normal".into() }
     }
 }
 
@@ -170,7 +178,7 @@ pub fn settings_get() -> Result<Settings, String> { settings() }
 
 fn merge_settings_patch(current: &Settings, patch: &serde_json::Value) -> Result<Settings, String> {
     let mut json = serde_json::to_value(current).map_err(|e| e.to_string())?;
-    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart", "field_preview"];
+    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart", "field_preview", "quick_tools", "quick_size"];
     for (key, value) in patch.as_object().ok_or("Réglages invalides")? {
         if !allowed.contains(&key.as_str()) { return Err(format!("Réglage non reconnu : {key}")); }
         json[key] = value.clone();
@@ -178,6 +186,12 @@ fn merge_settings_patch(current: &Settings, patch: &serde_json::Value) -> Result
     let mut cfg: Settings = serde_json::from_value(json).map_err(|e| e.to_string())?;
     cfg.model = "small".into(); // Older clients cannot restore a degraded quality profile.
     if !["hold", "toggle", "handsfree"].contains(&cfg.voice_mode.as_str()) || !["note", "application"].contains(&cfg.destination.as_str()) { return Err("Mode de dictée invalide".into()); }
+    if cfg.quick_tools.iter().any(|t| !QUICK_TOOLS.contains(&t.as_str()))
+        || (1..cfg.quick_tools.len()).any(|i| cfg.quick_tools[..i].contains(&cfg.quick_tools[i])) {
+        return Err("Bouton du petit socle inconnu ou en double.".into());
+    }
+    cfg.quick_tools.sort_by_key(|t| QUICK_TOOLS.iter().position(|known| known == t));
+    if !QUICK_SIZES.contains(&cfg.quick_size.as_str()) { return Err("Taille du petit socle inconnue.".into()); }
     if !THEME_IDS.contains(&cfg.theme.as_str()) { return Err("Thème inconnu".into()); }
     if cfg.theme_favorites.len() > THEME_IDS.len() || cfg.theme_favorites.iter().any(|id| !THEME_IDS.contains(&id.as_str())) { return Err("Favori de thème inconnu".into()); }
     if !cfg.theme_intensity.is_finite() || !(0.0..=1.0).contains(&cfg.theme_intensity) { return Err("L’intensité doit être comprise entre 0 et 100 %.".into()); }
@@ -254,6 +268,10 @@ pub async fn settings_update(app: AppHandle, patch: serde_json::Value) -> Result
             Ok(next)
         })?;
         emit_settings(&saved);
+        if old.quick_tools != saved.quick_tools || old.quick_size != saved.quick_size {
+            // The setting is saved even if Windows refuses the resize; the next start applies it.
+            let _ = crate::dock::apply_base(&app, &saved);
+        }
         Ok(saved)
     }).await.map_err(|e| e.to_string())?
 }
@@ -524,6 +542,23 @@ mod tests {
             NativePreference::Autostart => state.autostart = cfg.autostart,
             NativePreference::AlwaysOnTop => state.always_on_top = cfg.always_on_top,
         }
+    }
+
+    #[test]
+    fn small_base_tools_and_size_are_chosen_and_validated() {
+        let all: Vec<String> = ["capture", "notes", "add", "settings"].map(String::from).to_vec();
+        let cfg = Settings::default();
+        assert_eq!(cfg.quick_tools, all);
+        assert_eq!(cfg.quick_size, "normal");
+        let existing: Settings = serde_json::from_value(serde_json::json!({"workspace":"donnees"})).unwrap();
+        assert_eq!((existing.quick_tools, existing.quick_size.as_str()), (all, "normal"));
+        let next = merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["settings","notes","capture"],"quick_size":"grand"})).unwrap();
+        assert_eq!(next.quick_tools, ["capture", "notes", "settings"].map(String::from).to_vec(), "canonical order");
+        assert_eq!(next.quick_size, "grand");
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":[]})).unwrap().quick_tools.is_empty());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["web"]})).is_err());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["notes","notes"]})).is_err());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_size":"geant"})).is_err());
     }
 
     #[test]

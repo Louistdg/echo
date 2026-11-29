@@ -8,6 +8,7 @@ export interface Settings {
   quick_width:number; quick_height:number; quick_x:number|null; quick_y:number|null; python:string; model:string; language:string;
   voice_mode:'hold'|'toggle'|'handsfree'; destination:'note'|'application'; keep_audio:boolean; vad_silence_ms:number;
   input_device:string|null; shortcut_dictation:string; shortcut_capture:string; always_on_top:boolean; autostart:boolean; field_preview:boolean;
+  quick_tools:string[]; quick_size:'normal'|'grand'|'tres-grand';
 }
 export interface VoiceState {microphone_open:boolean; phase:string; mode:string; kind:string; session_id:string|null; text:string; partial:string; error:string|null; audio_path:string|null; duration_secs:number; level:number; progress:number|null; engine:string; message:string; target_label:string; queued:number;}
 export const emptyVoice:VoiceState={microphone_open:false,phase:'idle',mode:'hold',kind:'dictation',session_id:null,text:'',partial:'',error:null,audio_path:null,duration_secs:0,level:0,progress:null,engine:'cold',message:'Prêt à écouter',target_label:'',queued:0};

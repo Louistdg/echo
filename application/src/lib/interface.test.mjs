@@ -74,6 +74,19 @@ test('translation quick actions and capture resume stay directly accessible',()=
  assert.ok(dock.includes("if(action==='resume-capture'){await invoke('capture_resume');return}"));
  assert.ok(dock.includes('Reprendre la dernière capture'));
 });
+test('small base shows the chosen tools, a small settings button and the chosen size',()=>{
+ const quick=readFileSync(new URL('../routes/quick/+page.svelte',import.meta.url),'utf8');
+ const settings=readFileSync(new URL('../routes/settings/+page.svelte',import.meta.url),'utf8');
+ const api=readFileSync(new URL('./api.ts',import.meta.url),'utf8');
+ assert.ok(api.includes('quick_tools:string[]'));
+ assert.ok(api.includes("quick_size:'normal'|'grand'|'tres-grand'"));
+ for(const id of ['capture','notes','add','settings'])assert.ok(quick.includes(`shown('${id}')`),id);
+ assert.ok(quick.includes('class="tool settings mini"'));
+ assert.ok(quick.includes('style="--s:{scale}"'));
+ assert.ok(quick.includes("{#if !shown('add')&&(retained||error)}"),'badge moves to the microphone when + is hidden');
+ assert.ok(settings.includes('Taille du petit socle'));
+ for(const label of ['Capture d’écran','Bloc-notes Écho','Outils (+)','Réglages (petit bouton)'])assert.ok(settings.includes(label),label);
+});
 test('field draft preview is an explicit, saved voice setting',()=>{
  const settings=readFileSync(new URL('../routes/settings/+page.svelte',import.meta.url),'utf8');
  const api=readFileSync(new URL('./api.ts',import.meta.url),'utf8');
