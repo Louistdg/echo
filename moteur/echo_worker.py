@@ -16,9 +16,11 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import wave
 
@@ -355,6 +357,89 @@ def chauffer_vad():
     threading.Thread(target=travail, daemon=True).start()
 
 
+_MOT = re.compile(r"\w+")
+# Artefacts de sous-titrage que Whisper invente sur du bruit (texte normalisé).
+_ARTEFACTS_DEBUT = ("sous titrage", "sous titres")
+_ARTEFACTS_DEDANS = ("amara org",)
+_ARTEFACTS_EXACTS = ("merci d avoir regarde",)
+
+
+def _cle(mot):
+    return "".join(_MOT.findall(mot.lower()))
+
+
+def _normaliser(texte):
+    sans_accents = "".join(c for c in unicodedata.normalize("NFD", texte.lower())
+                           if not unicodedata.combining(c))
+    return " ".join(_MOT.findall(sans_accents.replace("_", " ")))
+
+
+def positions_utiles(mots):
+    """Indices des mots à garder : retire les boucles de décodage.
+
+    Une boucle est un groupe de 1 à 4 mots répété de suite (5 fois pour un mot
+    seul, 4 fois pour un groupe) ou au moins 3 « mots » sans lettre (« … … … »).
+    « non non non » ou « très très » restent intacts.
+    """
+    cles = [_cle(m) for m in mots]
+    garder = [True] * len(mots)
+    i = 0
+    while i < len(mots):
+        if not cles[i]:
+            fin = i
+            while fin < len(mots) and not cles[fin]:
+                fin += 1
+            if fin - i >= 3:
+                garder[i:fin] = [False] * (fin - i)
+            i = fin
+            continue
+        boucle = False
+        for taille in range(1, 5):
+            groupe = cles[i:i + taille]
+            if len(groupe) < taille or not all(groupe):
+                break
+            fin, fois = i + taille, 1
+            while cles[fin:fin + taille] == groupe:
+                fin += taille
+                fois += 1
+            if fois >= (5 if taille == 1 else 4):
+                garder[i:fin] = [False] * (fin - i)
+                i, boucle = fin, True
+                break
+        if not boucle:
+            i += 1
+    return [j for j, ok in enumerate(garder) if ok]
+
+
+def texte_utile(segment):
+    """Texte d'un segment Whisper, sans boucles ni sorties typiques du bruit."""
+    mots = (getattr(segment, "text", "") or "").split()
+    garder = positions_utiles(mots)
+    texte = " ".join(mots[j] for j in garder)
+    if not any(c.isalnum() for c in texte):
+        return ""
+    norme = _normaliser(texte)
+    if (norme.startswith(_ARTEFACTS_DEBUT) or any(a in norme for a in _ARTEFACTS_DEDANS)
+            or norme in _ARTEFACTS_EXACTS):
+        return ""
+    # Règle de silence de Whisper : probablement pas de parole et décodage incertain.
+    if (getattr(segment, "no_speech_prob", 0) or 0) > 0.6 and (getattr(segment, "avg_logprob", 0) or 0) < -1.0:
+        return ""
+    # Texte très répétitif sans boucle repérable mot à mot : rejeté entier.
+    if len(garder) == len(mots) and (getattr(segment, "compression_ratio", 0) or 0) > 2.4:
+        return ""
+    return texte
+
+
+def mots_utiles(segment):
+    """Mots horodatés de l'aperçu, filtrés comme le texte final."""
+    if not texte_utile(segment):
+        return []
+    mots = list(getattr(segment, "words", None) or [])
+    return [{"word": mots[j].word, "start": mots[j].start, "end": mots[j].end}
+            for j in positions_utiles([m.word for m in mots])]
+
+
 def transcription_options(request):
     preview = request.get("preview") is True
     # Final text keeps beam search in both profiles. Greedy Base decoding
@@ -638,12 +723,11 @@ class Engine:
                     for segment in segments:
                         if cancel.is_set():
                             break
-                        value = segment.text.strip()
+                        value = texte_utile(segment)
                         if value:
                             texts.append(value)
                         if request.get("preview") is True:
-                            words.extend({"word": word.word, "start": word.start, "end": word.end}
-                                         for word in (getattr(segment, "words", None) or []))
+                            words.extend(mots_utiles(segment))
                         emit("progress", id=identity,
                              progress=min(0.99, max(0, segment.end / duration)),
                              text=" ".join(texts),
@@ -735,6 +819,44 @@ def main():
 def self_test():
     import tempfile
     import unittest
+
+    class FiltreTests(unittest.TestCase):
+        @staticmethod
+        def segment(text, words=(), no_speech=0.01, logprob=-0.2, compression=1.3):
+            from types import SimpleNamespace
+            mots = [SimpleNamespace(word=w, start=i * 0.2, end=i * 0.2 + 0.15) for i, w in enumerate(words)]
+            return SimpleNamespace(text=text, words=mots, no_speech_prob=no_speech,
+                                   avg_logprob=logprob, compression_ratio=compression)
+
+        def test_loop_after_real_words_is_removed_and_real_words_kept(self):
+            boucle = " oh," * 40
+            seg = self.segment("Allez, allez, est-ce que ça marche ?" + boucle, compression=9.0)
+            self.assertEqual(texte_utile(seg), "Allez, allez, est-ce que ça marche ?")
+
+        def test_ellipsis_only_and_subtitle_artifacts_are_dropped(self):
+            self.assertEqual(texte_utile(self.segment("... ... ... ... ... ...")), "")
+            self.assertEqual(texte_utile(self.segment("…")), "")
+            seg = self.segment("quoi, quoi, quoi, quoi, quoi, quoi, quoi, Sous-titrage ST' 501", compression=4.0)
+            self.assertEqual(texte_utile(seg), "")
+            self.assertEqual(texte_utile(self.segment("Sous-titres réalisés par la communauté d'Amara.org")), "")
+
+        def test_phrase_loops_are_removed(self):
+            self.assertEqual(texte_utile(self.segment("c'est quoi, c'est quoi, c'est quoi, c'est quoi, c'est quoi")), "")
+
+        def test_normal_repetitions_and_numbers_are_kept(self):
+            phrase = "Non non non, c'est très très bien : 3 portes de 2,10 m, oui oui."
+            self.assertEqual(texte_utile(self.segment(phrase)), phrase)
+
+        def test_silence_and_unexplained_repetition_are_dropped(self):
+            self.assertEqual(texte_utile(self.segment("Merci beaucoup.", no_speech=0.9, logprob=-1.4)), "")
+            self.assertEqual(texte_utile(self.segment("Merci beaucoup.", no_speech=0.9, logprob=-0.3)), "Merci beaucoup.")
+            self.assertEqual(texte_utile(self.segment("la la ta la la ta la ta", compression=3.1)), "")
+
+        def test_preview_words_follow_the_same_filter(self):
+            mots = [" Bonjour,", " oh,", " oh,", " oh,", " oh,", " oh,", " oh."]
+            seg = self.segment("".join(mots), words=mots, compression=3.0)
+            self.assertEqual([m["word"] for m in mots_utiles(seg)], [" Bonjour,"])
+            self.assertEqual(mots_utiles(self.segment("... ... ...", words=[" ...", " ...", " ..."])), [])
 
     class PackagingTests(unittest.TestCase):
         def test_bundled_models_folder_becomes_the_offline_cache(self):
@@ -1055,6 +1177,7 @@ def self_test():
         unittest.defaultTestLoader.loadTestsFromTestCase(EngineTests),
     ])
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PackagingTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FiltreTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
 

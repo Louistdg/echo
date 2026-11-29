@@ -46,6 +46,9 @@ pub struct Settings {
     pub shortcut_capture: String,
     pub always_on_top: bool,
     pub autostart: bool,
+    /// Écrire le brouillon provisoire directement dans le champ cible pendant la
+    /// parole. Désactivé par défaut : certains éditeurs refusent son remplacement.
+    pub field_preview: bool,
 }
 
 impl Default for Settings {
@@ -55,7 +58,7 @@ impl Default for Settings {
             quick_width: 680.0, quick_height: 360.0, quick_x: None, quick_y: None, python: default_python(), model: "small".into(), language: "fr".into(),
             voice_mode: "toggle".into(), destination: "note".into(), keep_audio: false, vad_silence_ms: 850,
             input_device: None, shortcut_dictation: "Ctrl+Alt+Space".into(),
-            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false }
+            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false, field_preview: false }
     }
 }
 
@@ -167,7 +170,7 @@ pub fn settings_get() -> Result<Settings, String> { settings() }
 
 fn merge_settings_patch(current: &Settings, patch: &serde_json::Value) -> Result<Settings, String> {
     let mut json = serde_json::to_value(current).map_err(|e| e.to_string())?;
-    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart"];
+    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart", "field_preview"];
     for (key, value) in patch.as_object().ok_or("Réglages invalides")? {
         if !allowed.contains(&key.as_str()) { return Err(format!("Réglage non reconnu : {key}")); }
         json[key] = value.clone();
@@ -521,6 +524,16 @@ mod tests {
             NativePreference::Autostart => state.autostart = cfg.autostart,
             NativePreference::AlwaysOnTop => state.always_on_top = cfg.always_on_top,
         }
+    }
+
+    #[test]
+    fn field_draft_preview_is_off_by_default_and_can_be_enabled() {
+        assert!(!Settings::default().field_preview);
+        let existing: Settings = serde_json::from_value(serde_json::json!({"workspace":"donnees","python":"python","voice_mode":"toggle"})).unwrap();
+        assert!(!existing.field_preview);
+        let enabled = merge_settings_patch(&existing, &serde_json::json!({"field_preview":true})).unwrap();
+        assert!(enabled.field_preview);
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["field_preview"], true);
     }
 
     #[test]

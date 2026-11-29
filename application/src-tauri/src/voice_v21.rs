@@ -100,6 +100,7 @@ struct SessionSpec {
     python: String, model: String, language: String, keep_audio: bool,
     #[serde(default)] epoch: u64,
     #[serde(default)] hotwords: String,
+    #[serde(default)] field_preview: bool,
 }
 struct Active {
     spec: SessionSpec, started: Instant, stream: Option<capture::StreamCapture>,
@@ -354,6 +355,11 @@ fn preview_event(app:&AppHandle,event:&Value)->bool{
 }
 
 
+/// The provisional draft is written into the target field only on request.
+/// Without it, the live preview stays in Écho and each final phrase is typed once.
+fn writes_draft_in_field(spec:&SessionSpec)->bool{
+    spec.field_preview&&streams_phrases(&spec.kind,&spec.mode)
+}
 // DELIVERY serializes preview, final replacement and removal. Native UIA calls
 // must never hold RUNTIME or PREVIEW, including when they wait for focus.
 fn inline_preview_write(app:&AppHandle,session:&str,epoch:u64,generation:u64,speech_phrase:Option<&str>,text:&str){
@@ -361,7 +367,7 @@ fn inline_preview_write(app:&AppHandle,session:&str,epoch:u64,generation:u64,spe
     let context={
         let runtime=RUNTIME.lock().unwrap();
         let Some(active)=runtime.active.as_ref().filter(|a|a.spec.id==session&&a.spec.epoch==epoch)else{return};
-        if !streams_phrases(&active.spec.kind,&active.spec.mode)||STOP_REQUESTED.load(Ordering::SeqCst){return}
+        if !writes_draft_in_field(&active.spec)||STOP_REQUESTED.load(Ordering::SeqCst){return}
         let pending=runtime.current.is_some()||!runtime.jobs.is_empty();
         let Some(ticket)=runtime.inline.propose(session,epoch,generation,text,pending,speech_phrase)else{return};
         if !runtime.inline.accepts(&ticket,EPOCH.load(Ordering::SeqCst),pending){return}
@@ -614,7 +620,8 @@ fn session_spec(kind: String, mode_override: Option<String>) -> Result<(SessionS
     Ok((SessionSpec { id: uuid::Uuid::new_v4().to_string(), mode, kind,
         workspace: settings.workspace, target, fallback, target_label: label,
         python: settings.python, model: settings.model, language: settings.language,
-        keep_audio: settings.keep_audio, epoch: EPOCH.load(Ordering::SeqCst), hotwords: settings.personal_words.join(", ") }, settings.input_device, settings.vad_silence_ms))
+        keep_audio: settings.keep_audio, epoch: EPOCH.load(Ordering::SeqCst), hotwords: settings.personal_words.join(", "),
+        field_preview: settings.field_preview }, settings.input_device, settings.vad_silence_ms))
 }
 fn level(app: &AppHandle, session: &str, rms: f32) {
     { let mut runtime = RUNTIME.lock().unwrap();
@@ -1216,6 +1223,17 @@ mod tests {
         assert_eq!(jobs.len(),2);assert_eq!(jobs[0].status,"result");
     }
     #[test]
+    fn field_draft_is_opt_in_and_older_journals_stay_final_only(){
+        let mut spec=sample_job().spec; spec.mode="toggle".into();
+        assert!(!writes_draft_in_field(&spec),"off unless the setting enables it");
+        spec.field_preview=true; assert!(writes_draft_in_field(&spec));
+        spec.mode="hold".into(); assert!(!writes_draft_in_field(&spec),"hold mode does not stream phrases");
+        spec.mode="toggle".into(); spec.kind="recording".into(); assert!(!writes_draft_in_field(&spec));
+        let mut value=serde_json::to_value(sample_job()).unwrap();value["spec"].as_object_mut().unwrap().remove("field_preview");
+        let restored:Job=serde_json::from_value(value).unwrap();
+        assert!(!restored.spec.field_preview);
+    }
+    #[test]
     fn idle_state_does_not_claim_an_unloaded_engine_is_ready(){
         let state=VoiceState::default();
         assert_eq!(state.engine,"cold");
@@ -1245,7 +1263,7 @@ mod tests {
         let note = FrozenNote { workspace: "D:/original".into(), path: "premier.md".into() };
         Job { id: "operation-stable".into(), spec: SessionSpec { id: "session".into(), mode: "hold".into(), kind: "dictation".into(),
             workspace: note.workspace.clone(), target: Target::Note { note: note.clone() }, fallback: note,
-            target_label: "premier.md".into(), python: "python".into(), model: "small".into(), language: "fr".into(), keep_audio: false, epoch: 7, hotwords: String::new() },
+            target_label: "premier.md".into(), python: "python".into(), model: "small".into(), language: "fr".into(), keep_audio: false, epoch: 7, hotwords: String::new(), field_preview: false },
             audio_path: "D:/original/.echo/audio/prise.wav".into(), duration_secs: 2.0, status: "queued".into(), text: "Écho, été, œuf.".into(), error: None, provisional: false }
     }
     #[test]

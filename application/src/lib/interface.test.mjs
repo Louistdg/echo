@@ -74,6 +74,13 @@ test('translation quick actions and capture resume stay directly accessible',()=
  assert.ok(dock.includes("if(action==='resume-capture'){await invoke('capture_resume');return}"));
  assert.ok(dock.includes('Reprendre la dernière capture'));
 });
+test('field draft preview is an explicit, saved voice setting',()=>{
+ const settings=readFileSync(new URL('../routes/settings/+page.svelte',import.meta.url),'utf8');
+ const api=readFileSync(new URL('./api.ts',import.meta.url),'utf8');
+ assert.ok(api.includes('field_preview:boolean'));
+ assert.ok(settings.includes('name="field_preview" bind:checked={draft.field_preview} onchange={edit}'));
+ assert.ok(settings.includes('Écrire le brouillon directement dans le champ'));
+});
 test('settings show engine state immediately',()=>{
  const settings=readFileSync(new URL('../routes/settings/+page.svelte',import.meta.url),'utf8');
  assert.ok(settings.includes("invoke<VoiceState>('voice_get')"));
