@@ -2,7 +2,7 @@
 """Écho V3: offline faster-whisper worker, JSON lines over standard I/O.
 
 The transcription thread keeps the preview and final models resident. The input thread also
-runs Silero on a sliding audio window for continuous, explicitly armed listening.
+runs recurrent Silero frames for continuous, explicitly armed listening.
 No microphone is opened here, no network endpoint is created, no text is logged.
 """
 from __future__ import annotations
@@ -16,18 +16,38 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import wave
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def configurer_modeles_embarques(dossier=None, environ=os.environ):
+    """Utilise moteur/modeles comme cache Hugging Face hors ligne s'il existe.
+
+    Un paquet portable apporte ses modèles Whisper : ils doivent être trouvés
+    sans dépendre du cache du profil Windows. Doit précéder tout import de
+    huggingface_hub, qui lit HF_HUB_CACHE au chargement.
+    """
+    dossier = Path(__file__).resolve().parent / "modeles" if dossier is None else Path(dossier)
+    if not dossier.is_dir():
+        return False
+    environ["HF_HUB_CACHE"] = str(dossier)
+    return True
+
+
+configurer_modeles_embarques()
 RATE = 16000
 BLOCK = 3200  # 200 ms: bounded IPC and VAD work, with a 600 ms pre-roll.
 MAX_UTTERANCE = RATE * 30
+MAX_LIVE_SECONDS = 300
 _PRINT = threading.Lock()
 
 
@@ -39,34 +59,59 @@ def emit(event: str, **values):
             os._exit(0)
 
 
+class PhraseLimitReached(RuntimeError):
+    """A bounded live phrase was sealed; the microphone must now stop."""
+
+
 class Segmenter:
     """Sample-counted utterance boundaries, independent of audio inference.
 
-    Only the short pre-roll lives in memory during silence. Speech is bounded to
-    30 seconds and sealed as PCM16 WAV before announcing it to the parent.
+    Only the short pre-roll lives in memory during silence. The default 30-second
+    bound is kept for existing callers; live listening sets its own finite bound.
+    Speech is sealed as PCM16 WAV before announcing it to the parent.
     """
 
-    def __init__(self, directory: str, session: str, silence_ms: int, send=emit):
+    def __init__(self, directory: str, session: str, silence_ms: int, send=emit,
+                 *, preroll_samples=RATE * 3 // 5, max_utterance=MAX_UTTERANCE,
+                 stop_at_limit=False):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.session = session
         self.silence = RATE * max(350, min(6000, silence_ms)) // 1000
         self.send = send
-        self.preroll = collections.deque(maxlen=3)
+        self.preroll = collections.deque()
+        self.preroll_limit = max(0, int(preroll_samples))
+        self.preroll_size = 0
+        self.max_utterance = max(1, int(max_utterance))
+        self.stop_at_limit = stop_at_limit
         self.audio = bytearray()
         self.id = None
         self.quiet = 0
         self.voiced_samples = 0
 
+    def remember(self, pcm):
+        if not pcm:
+            return
+        self.preroll.append(pcm)
+        self.preroll_size += len(pcm) // 2
+        while self.preroll_size > self.preroll_limit:
+            first = self.preroll.popleft()
+            excess = self.preroll_size - self.preroll_limit
+            removed = min(excess, len(first) // 2)
+            self.preroll_size -= removed
+            if removed * 2 < len(first):
+                self.preroll.appendleft(first[removed * 2:])
+
     def consume(self, pcm: bytes, voiced: bool):
         samples = len(pcm) // 2
         if self.id is None:
             if not voiced:
-                self.preroll.append(pcm)
+                self.remember(pcm)
                 return
             self.id = str(uuid.uuid4())
             self.audio = bytearray(b"".join(self.preroll))
             self.preroll.clear()
+            self.preroll_size = 0
             self.quiet = self.voiced_samples = 0
             self.send("speech_start", session=self.session, id=self.id,
                       path=str(self.directory / (self.id + ".wav")))
@@ -76,20 +121,26 @@ class Segmenter:
             self.quiet = 0
         else:
             self.quiet += samples
-        if self.quiet >= self.silence or len(self.audio) // 2 >= MAX_UTTERANCE:
+        limited = len(self.audio) // 2 >= self.max_utterance
+        if self.quiet >= self.silence or limited:
             self.finish()
+            if limited and self.stop_at_limit:
+                raise PhraseLimitReached(
+                    f"Limite de {self.max_utterance // RATE} s de parole continue atteinte. "
+                    "L’audio est conservé ; reprends la dictée après une pause.")
 
-    def finish(self, cancelled=False):
+    def finish(self, cancelled=False, allow_short=False):
         if self.id is None:
             return
         identity, audio, spoken = self.id, bytes(self.audio), self.voiced_samples
         self.id = None
         self.audio.clear()
         self.preroll.clear()
+        self.preroll_size = 0
         self.quiet = self.voiced_samples = 0
         # A short syllable can still be useful; the final VAD filter decides
         # whether there is speech. Empty and sub-100ms triggers are ignored.
-        if spoken < RATE // 10:
+        if spoken < RATE // 10 and not allow_short:
             self.send("speech_empty", session=self.session, id=identity)
             return
         final = self.directory / (identity + ".wav")
@@ -110,42 +161,61 @@ class Segmenter:
 
 
 class LiveVad:
-    def __init__(self, request):
+    def __init__(self, request, detector=None):
         import numpy as np
-        from faster_whisper.vad import get_speech_timestamps, get_vad_model
-        get_vad_model()  # Fail before announcing that hands-free is ready.
+        from echo_streaming_vad import FRAME, StatefulSilero
         self.np = np
-        self.detect = get_speech_timestamps
+        self.frame = FRAME
+        # Fail before announcing ready. The adapter reuses the installed ONNX
+        # session; only h/c and 64 samples of context belong to this listening.
+        self.detector = detector if detector is not None else StatefulSilero()
+        limit = max(1, min(MAX_LIVE_SECONDS, int(request.get("max_phrase_secs", MAX_LIVE_SECONDS))))
         self.segmenter = Segmenter(request["directory"], request["id"],
-                                   int(request.get("silence_ms", 900)))
+                                   int(request.get("silence_ms", 900)), send=emit,
+                                   max_utterance=RATE * limit, stop_at_limit=True)
         self.pending = bytearray()
-        self.context = bytearray()
+        self.closed = False
+
+    def voiced(self, pcm, terminal=False):
+        audio = self.np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768
+        if terminal and len(audio) < self.frame:
+            # Padding is only an input to the classifier. The WAV always keeps
+            # the original PCM and its exact number of samples.
+            audio = self.np.pad(audio, (0, self.frame - len(audio)))
+        probability = self.detector.probability(audio)
+        return probability >= 0.5 or (self.segmenter.id is not None and probability >= 0.35)
 
     def feed(self, pcm):
+        if self.closed:
+            return
         if len(pcm) % 2:
             raise ValueError("PCM16 incomplet")
         self.pending.extend(pcm)
-        while len(self.pending) >= BLOCK * 2:
-            block = bytes(self.pending[:BLOCK * 2])
-            del self.pending[:BLOCK * 2]
-            self.context.extend(block)
-            # 1.2 s gives Silero speech context while keeping each call bounded.
-            if len(self.context) > RATE * 2 * 6 // 5:
-                del self.context[:-RATE * 2 * 6 // 5]
-            audio = self.np.frombuffer(bytes(self.context), dtype="<i2").astype("float32") / 32768
-            speech = self.detect(audio, sampling_rate=RATE,
-                                 min_speech_duration_ms=80,
-                                 min_silence_duration_ms=100,
-                                 speech_pad_ms=0, threshold=0.5)
-            voiced = any(s["end"] > len(audio) - BLOCK for s in speech)
-            self.segmenter.consume(block, voiced)
+        try:
+            while len(self.pending) >= self.frame * 2:
+                block = bytes(self.pending[:self.frame * 2])
+                del self.pending[:self.frame * 2]
+                self.segmenter.consume(block, self.voiced(block))
+        except PhraseLimitReached:
+            # The durable utterance was emitted before raising. Do not create
+            # another phrase when main() cleans up this session after the error.
+            self.closed = True
+            self.pending.clear()
+            raise
 
     def finish(self, cancelled=False):
-        # Preserve the remaining (<200 ms) samples when stopping mid-phrase.
-        if self.segmenter.id is not None and self.pending:
-            self.segmenter.audio.extend(self.pending)
+        if self.closed:
+            return
+        self.closed = True
+        tail = bytes(self.pending)
         self.pending.clear()
-        self.segmenter.finish(cancelled=cancelled)
+        if self.segmenter.id is not None:
+            self.segmenter.audio.extend(tail)
+        elif tail:
+            # A short word may only be recognized in this last incomplete frame.
+            # Classify it even when no speech_start has been announced yet.
+            self.segmenter.consume(tail, self.voiced(tail, terminal=True))
+        self.segmenter.finish(cancelled=cancelled, allow_short=True)
 
 
 def read_audio(path):
@@ -285,6 +355,89 @@ def chauffer_vad():
             emit("warning", message=f"VAD non precharge : {exc}")
 
     threading.Thread(target=travail, daemon=True).start()
+
+
+_MOT = re.compile(r"\w+")
+# Artefacts de sous-titrage que Whisper invente sur du bruit (texte normalisé).
+_ARTEFACTS_DEBUT = ("sous titrage", "sous titres")
+_ARTEFACTS_DEDANS = ("amara org",)
+_ARTEFACTS_EXACTS = ("merci d avoir regarde",)
+
+
+def _cle(mot):
+    return "".join(_MOT.findall(mot.lower()))
+
+
+def _normaliser(texte):
+    sans_accents = "".join(c for c in unicodedata.normalize("NFD", texte.lower())
+                           if not unicodedata.combining(c))
+    return " ".join(_MOT.findall(sans_accents.replace("_", " ")))
+
+
+def positions_utiles(mots):
+    """Indices des mots à garder : retire les boucles de décodage.
+
+    Une boucle est un groupe de 1 à 4 mots répété de suite (5 fois pour un mot
+    seul, 4 fois pour un groupe) ou au moins 3 « mots » sans lettre (« … … … »).
+    « non non non » ou « très très » restent intacts.
+    """
+    cles = [_cle(m) for m in mots]
+    garder = [True] * len(mots)
+    i = 0
+    while i < len(mots):
+        if not cles[i]:
+            fin = i
+            while fin < len(mots) and not cles[fin]:
+                fin += 1
+            if fin - i >= 3:
+                garder[i:fin] = [False] * (fin - i)
+            i = fin
+            continue
+        boucle = False
+        for taille in range(1, 5):
+            groupe = cles[i:i + taille]
+            if len(groupe) < taille or not all(groupe):
+                break
+            fin, fois = i + taille, 1
+            while cles[fin:fin + taille] == groupe:
+                fin += taille
+                fois += 1
+            if fois >= (5 if taille == 1 else 4):
+                garder[i:fin] = [False] * (fin - i)
+                i, boucle = fin, True
+                break
+        if not boucle:
+            i += 1
+    return [j for j, ok in enumerate(garder) if ok]
+
+
+def texte_utile(segment):
+    """Texte d'un segment Whisper, sans boucles ni sorties typiques du bruit."""
+    mots = (getattr(segment, "text", "") or "").split()
+    garder = positions_utiles(mots)
+    texte = " ".join(mots[j] for j in garder)
+    if not any(c.isalnum() for c in texte):
+        return ""
+    norme = _normaliser(texte)
+    if (norme.startswith(_ARTEFACTS_DEBUT) or any(a in norme for a in _ARTEFACTS_DEDANS)
+            or norme in _ARTEFACTS_EXACTS):
+        return ""
+    # Règle de silence de Whisper : probablement pas de parole et décodage incertain.
+    if (getattr(segment, "no_speech_prob", 0) or 0) > 0.6 and (getattr(segment, "avg_logprob", 0) or 0) < -1.0:
+        return ""
+    # Texte très répétitif sans boucle repérable mot à mot : rejeté entier.
+    if len(garder) == len(mots) and (getattr(segment, "compression_ratio", 0) or 0) > 2.4:
+        return ""
+    return texte
+
+
+def mots_utiles(segment):
+    """Mots horodatés de l'aperçu, filtrés comme le texte final."""
+    if not texte_utile(segment):
+        return []
+    mots = list(getattr(segment, "words", None) or [])
+    return [{"word": mots[j].word, "start": mots[j].start, "end": mots[j].end}
+            for j in positions_utiles([m.word for m in mots])]
 
 
 def transcription_options(request):
@@ -570,12 +723,11 @@ class Engine:
                     for segment in segments:
                         if cancel.is_set():
                             break
-                        value = segment.text.strip()
+                        value = texte_utile(segment)
                         if value:
                             texts.append(value)
                         if request.get("preview") is True:
-                            words.extend({"word": word.word, "start": word.start, "end": word.end}
-                                         for word in (getattr(segment, "words", None) or []))
+                            words.extend(mots_utiles(segment))
                         emit("progress", id=identity,
                              progress=min(0.99, max(0, segment.end / duration)),
                              text=" ".join(texts),
@@ -668,6 +820,55 @@ def self_test():
     import tempfile
     import unittest
 
+    class FiltreTests(unittest.TestCase):
+        @staticmethod
+        def segment(text, words=(), no_speech=0.01, logprob=-0.2, compression=1.3):
+            from types import SimpleNamespace
+            mots = [SimpleNamespace(word=w, start=i * 0.2, end=i * 0.2 + 0.15) for i, w in enumerate(words)]
+            return SimpleNamespace(text=text, words=mots, no_speech_prob=no_speech,
+                                   avg_logprob=logprob, compression_ratio=compression)
+
+        def test_loop_after_real_words_is_removed_and_real_words_kept(self):
+            boucle = " oh," * 40
+            seg = self.segment("Allez, allez, est-ce que ça marche ?" + boucle, compression=9.0)
+            self.assertEqual(texte_utile(seg), "Allez, allez, est-ce que ça marche ?")
+
+        def test_ellipsis_only_and_subtitle_artifacts_are_dropped(self):
+            self.assertEqual(texte_utile(self.segment("... ... ... ... ... ...")), "")
+            self.assertEqual(texte_utile(self.segment("…")), "")
+            seg = self.segment("quoi, quoi, quoi, quoi, quoi, quoi, quoi, Sous-titrage ST' 501", compression=4.0)
+            self.assertEqual(texte_utile(seg), "")
+            self.assertEqual(texte_utile(self.segment("Sous-titres réalisés par la communauté d'Amara.org")), "")
+
+        def test_phrase_loops_are_removed(self):
+            self.assertEqual(texte_utile(self.segment("c'est quoi, c'est quoi, c'est quoi, c'est quoi, c'est quoi")), "")
+
+        def test_normal_repetitions_and_numbers_are_kept(self):
+            phrase = "Non non non, c'est très très bien : 3 portes de 2,10 m, oui oui."
+            self.assertEqual(texte_utile(self.segment(phrase)), phrase)
+
+        def test_silence_and_unexplained_repetition_are_dropped(self):
+            self.assertEqual(texte_utile(self.segment("Merci beaucoup.", no_speech=0.9, logprob=-1.4)), "")
+            self.assertEqual(texte_utile(self.segment("Merci beaucoup.", no_speech=0.9, logprob=-0.3)), "Merci beaucoup.")
+            self.assertEqual(texte_utile(self.segment("la la ta la la ta la ta", compression=3.1)), "")
+
+        def test_preview_words_follow_the_same_filter(self):
+            mots = [" Bonjour,", " oh,", " oh,", " oh,", " oh,", " oh,", " oh."]
+            seg = self.segment("".join(mots), words=mots, compression=3.0)
+            self.assertEqual([m["word"] for m in mots_utiles(seg)], [" Bonjour,"])
+            self.assertEqual(mots_utiles(self.segment("... ... ...", words=[" ...", " ...", " ..."])), [])
+
+    class PackagingTests(unittest.TestCase):
+        def test_bundled_models_folder_becomes_the_offline_cache(self):
+            with tempfile.TemporaryDirectory() as folder:
+                models = Path(folder) / "modeles"
+                environ = {"HF_HUB_CACHE": "cache-ailleurs"}
+                self.assertFalse(configurer_modeles_embarques(models, environ))
+                self.assertEqual(environ["HF_HUB_CACHE"], "cache-ailleurs")
+                models.mkdir()
+                self.assertTrue(configurer_modeles_embarques(models, environ))
+                self.assertEqual(environ["HF_HUB_CACHE"], str(models))
+
     class StartupTests(unittest.TestCase):
         def run_main(self, fail_import=False):
             import builtins
@@ -755,6 +956,16 @@ def self_test():
             self.assertTrue(Path(event[1]["path"]).is_file())
 
     class EngineTests(unittest.TestCase):
+        def setUp(self):
+            from unittest.mock import DEFAULT, patch
+
+            # Keep hardware probes and Silero warmup outside the scheduling
+            # and cache tests. Their synthetic models represent job decodes.
+            model_probes = patch.multiple(sys.modules[__name__],
+                                          _verifier_inference=DEFAULT, chauffer_vad=DEFAULT)
+            model_probes.start()
+            self.addCleanup(model_probes.stop)
+
         @unittest.skipUnless(os.name == "nt", "Windows scheduling only")
         def test_final_priority_restored_after_failure_and_preview_unchanged(self):
             import ctypes
@@ -884,7 +1095,7 @@ def self_test():
                 engine = Engine.__new__(Engine)
                 engine.model = None;engine.model_name = None;engine.models = collections.OrderedDict()
                 engine.load("base");engine.load("small")
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "model absent"):
                     engine.load("missing")
                 self.assertEqual(set(engine.models), {"base"})
                 engine.load("base")
@@ -965,6 +1176,8 @@ def self_test():
         unittest.defaultTestLoader.loadTestsFromTestCase(SegmentTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(EngineTests),
     ])
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PackagingTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FiltreTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
 

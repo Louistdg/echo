@@ -1,0 +1,55 @@
+name: Tests Écho V3
+
+on:
+  push:
+    branches: [reprise/echo-v3-copilot-20261202]
+  pull_request:
+    branches: [v3, reprise/echo-v3-copilot-20261202]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: echo-v3-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Interface, moteur simulé et Rust Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: application/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Installer les dépendances de l'interface
+        run: npm ci
+        working-directory: application
+      - name: Vérifier Svelte et TypeScript
+        run: npm run check
+        working-directory: application
+      - name: Tester l'interface
+        run: npm test
+        working-directory: application
+      - name: Compiler l'interface
+        run: npm run build
+        working-directory: application
+      - name: Installer les dépendances des tests Python
+        run: python -m pip install --disable-pip-version-check -r requirements-tests.txt
+      - name: Tester le moteur sans microphone ni modèle
+        run: python scripts/test-python.py
+      - name: Préparer Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Tester le code natif Windows
+        run: cargo +stable test --locked --manifest-path application/src-tauri/Cargo.toml

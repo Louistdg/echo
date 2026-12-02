@@ -4,6 +4,41 @@ use serde::{Deserialize,Serialize};
 use tauri::{AppHandle,Emitter,Manager,LogicalSize,PhysicalPosition,WebviewUrl,WebviewWindow,WebviewWindowBuilder};
 pub(crate) const BASE_W:f64=244.0;
 pub(crate) const BASE_H:f64=64.0;
+static BASE:LazyLock<Mutex<(f64,f64)>>=LazyLock::new(||Mutex::new((BASE_W,BASE_H)));
+/// Current logical size of the compact base.
+pub(crate) fn base_size()->(f64,f64){BASE.lock().map(|b|*b).unwrap_or((BASE_W,BASE_H))}
+/// Logical size from the chosen tools and scale. Chrome 16, grip 18, microphone 44,
+/// standard tool 38, small settings button 26, 2 px gaps and 4 px of slack.
+pub(crate) fn base_dimensions(tools:&[String],size:&str)->(f64,f64){
+ let has=|id:&str|tools.iter().any(|t|t==id);
+ let standard=["capture","notes","add"].into_iter().filter(|id|has(id)).count() as f64;
+ let settings=if has("settings"){1.0}else{0.0};
+ let gaps=2.0*(1.0+standard+settings);
+ let width=16.0+18.0+44.0+38.0*standard+26.0*settings+gaps+4.0;
+ let scale=match size{"grand"=>1.25,"tres-grand"=>1.5,_=>1.0};
+ ((width*scale).ceil(),(BASE_H*scale).ceil())
+}
+fn constrain_base(base:&WebviewWindow,w:f64,h:f64)->Result<(),String>{
+ base.set_min_size(None::<LogicalSize<f64>>).map_err(|e|e.to_string())?;
+ base.set_max_size(None::<LogicalSize<f64>>).map_err(|e|e.to_string())?;
+ base.set_size(LogicalSize::new(w,h)).map_err(|e|e.to_string())?;
+ base.set_min_size(Some(LogicalSize::new(w,h))).map_err(|e|e.to_string())?;
+ base.set_max_size(Some(LogicalSize::new(w,h))).map_err(|e|e.to_string())
+}
+/// Applies a new tool choice or scale. The bottom-right corner stays in place.
+pub fn apply_base(app:&AppHandle,cfg:&crate::workspace::Settings)->Result<(),String>{
+ let (w,h)=base_dimensions(&cfg.quick_tools,&cfg.quick_size);
+ *BASE.lock().map_err(|_|"Socle indisponible")?=(w,h);
+ let base=app.get_webview_window("quick").ok_or("Socle indisponible")?;
+ let before=base.outer_position().ok().zip(base.outer_size().ok());
+ constrain_base(&base,w,h)?;
+ if let Some((p,old))=before{
+  let scale=base.scale_factor().map_err(|e|e.to_string())?;
+  let x=p.x+old.width as i32-(w*scale).round() as i32;let y=p.y+old.height as i32-(h*scale).round() as i32;
+  let b=bounded_position(area(&base),x,y,scale);base.set_position(PhysicalPosition::new(b.x,b.y)).map_err(|e|e.to_string())?;
+ }
+ align(app)
+}
 static STATE:LazyLock<Mutex<DockState>>=LazyLock::new(||Mutex::new(DockState::default()));
 static PANEL_CREATE:Mutex<()>=Mutex::new(());
 static SAVE_PENDING:AtomicBool=AtomicBool::new(false);
@@ -33,8 +68,9 @@ fn work_area(w:&WebviewWindow)->Option<Area>{
 fn work_area(_w:&WebviewWindow)->Option<Area>{None}
 fn area(w:&WebviewWindow)->Area{work_area(w).or_else(||w.current_monitor().ok().flatten().map(|m|Area{left:m.position().x,top:m.position().y,right:m.position().x+m.size().width as i32,bottom:m.position().y+m.size().height as i32})).unwrap_or(Area{left:0,top:0,right:1920,bottom:1040})}
 fn bounded_position(a:Area,x:i32,y:i32,scale:f64)->Position{
- let max_x=(a.right-(BASE_W*scale).ceil() as i32).max(a.left);
- let max_y=(a.bottom-(BASE_H*scale).ceil() as i32).max(a.top);
+ let (bw,bh)=base_size();
+ let max_x=(a.right-(bw*scale).ceil() as i32).max(a.left);
+ let max_y=(a.bottom-(bh*scale).ceil() as i32).max(a.top);
  Position{x:x.clamp(a.left,max_x),y:y.clamp(a.top,max_y)}
 }
 fn bounded_size(width:f64,height:f64,a:Area,base_y:i32,scale:f64)->(f64,f64){
@@ -67,7 +103,7 @@ fn align(app:&AppHandle)->Result<(),String>{
  if let Ok(old)=base.outer_position(){if old.x!=pos.x||old.y!=pos.y{base.set_position(PhysicalPosition::new(pos.x,pos.y)).map_err(|e|e.to_string())?;}}
  let (width,height)=bounded_size(state.width,state.height,a,pos.y,scale);
  panel.set_size(LogicalSize::new(width,height)).map_err(|e|e.to_string())?;
- let right=pos.x+(BASE_W*scale).round() as i32;
+ let right=pos.x+(base_size().0*scale).round() as i32;
  let x=(right-(width*scale).round() as i32).clamp(a.left,(a.right-(width*scale).round() as i32).max(a.left));
  panel.set_position(PhysicalPosition::new(x,pos.y-((height+8.0)*scale).round() as i32)).map_err(|e|e.to_string())?;
  Ok(())
@@ -91,13 +127,13 @@ pub fn init(app:&AppHandle)->Result<(),String>{
  // Tao 0.37.1: native shadow on a hidden frameless window adds a caption at first resize.
  // Use the CSS shadow and disable it before changing client-size constraints.
  base.set_shadow(false).map_err(|e|e.to_string())?;
- base.set_min_size(Some(LogicalSize::new(BASE_W,BASE_H))).map_err(|e|e.to_string())?;
- base.set_max_size(Some(LogicalSize::new(BASE_W,BASE_H))).map_err(|e|e.to_string())?;
+ let (w,h)=crate::workspace::settings().map(|c|base_dimensions(&c.quick_tools,&c.quick_size)).unwrap_or((BASE_W,BASE_H));
+ *BASE.lock().map_err(|_|"Socle indisponible")?=(w,h);
+ constrain_base(&base,w,h)?;
  base.set_resizable(false).map_err(|e|e.to_string())?;
- base.set_size(LogicalSize::new(BASE_W,BASE_H)).map_err(|e|e.to_string())?;
  let a=area(&base);let scale=base.scale_factor().map_err(|e|e.to_string())?;
  let saved=std::fs::read(position_path()).ok().and_then(|raw|serde_json::from_slice::<Position>(&raw).ok());
- let p=saved.unwrap_or(Position{x:a.right-((BASE_W+20.0)*scale).round() as i32,y:a.bottom-((BASE_H+16.0)*scale).round() as i32});
+ let p=saved.unwrap_or(Position{x:a.right-((w+20.0)*scale).round() as i32,y:a.bottom-((h+16.0)*scale).round() as i32});
  let p=bounded_position(a,p.x,p.y,scale);base.set_position(PhysicalPosition::new(p.x,p.y)).map_err(|e|e.to_string())?;
  let handle=app.clone();
  base.on_window_event(move|event|{if matches!(event,tauri::WindowEvent::Moved(_)|tauri::WindowEvent::ScaleFactorChanged{..}){let _=align(&handle);save_position(&handle);}});
@@ -136,13 +172,23 @@ pub fn init(app:&AppHandle)->Result<(),String>{
 }
 #[tauri::command]pub fn dock_reset(app:AppHandle)->Result<(),String>{
  let _=std::fs::remove_file(position_path());let base=app.get_webview_window("quick").ok_or("Socle indisponible")?;let a=area(&base);let scale=base.scale_factor().map_err(|e|e.to_string())?;
- base.set_position(PhysicalPosition::new(a.right-((BASE_W+20.0)*scale).round() as i32,a.bottom-((BASE_H+16.0)*scale).round() as i32)).map_err(|e|e.to_string())?;align(&app)
+ let (w,h)=base_size();
+ base.set_position(PhysicalPosition::new(a.right-((w+20.0)*scale).round() as i32,a.bottom-((h+16.0)*scale).round() as i32)).map_err(|e|e.to_string())?;align(&app)
 }
 #[tauri::command]pub async fn dock_pin(app:AppHandle,pinned:bool)->Result<crate::workspace::Settings,String>{
  crate::workspace::settings_update(app,serde_json::json!({"always_on_top":pinned})).await
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn base_size_follows_visible_tools_and_chosen_scale(){
+  let tools=|names:&[&str]|names.iter().map(|n|n.to_string()).collect::<Vec<_>>();
+  assert_eq!(base_dimensions(&tools(&["capture","notes","add","settings"]),"normal"),(232.0,64.0));
+  assert_eq!(base_dimensions(&tools(&["capture","notes","settings"]),"normal"),(192.0,64.0));
+  assert_eq!(base_dimensions(&tools(&["capture","notes","settings"]),"grand"),(240.0,80.0));
+  assert_eq!(base_dimensions(&tools(&["capture","notes","settings"]),"tres-grand"),(288.0,96.0));
+  assert_eq!(base_dimensions(&tools(&[]),"normal"),(84.0,64.0),"the microphone always stays");
+  assert_eq!(base_dimensions(&tools(&["capture"]),"inconnu"),base_dimensions(&tools(&["capture"]),"normal"));
+ }
  #[test]fn geometry_respects_secondary_monitor_and_taskbar(){let a=Area{left:-1920,top:0,right:0,bottom:1040};let p=bounded_position(a,600,2000,1.0);assert_eq!((p.x,p.y),(-244,976));let (w,h)=bounded_size(1000.0,2000.0,a,p.y,1.0);assert_eq!((w,h),(640.0,968.0));}
  #[test]fn geometry_scales_and_does_not_cross_work_area(){let a=Area{left:0,top:40,right:1280,bottom:720};let p=bounded_position(a,2000,-2,1.5);assert_eq!((p.x,p.y),(914,40));assert_eq!(bounded_size(360.0,600.0,a,580,1.5),(360.0,352.0));}
 }

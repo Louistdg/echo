@@ -1,0 +1,2 @@
+# Le bootstrap doit rester executable par bash apres un checkout Windows.
+*.sh text eol=lf

@@ -33,7 +33,8 @@ fn follow_active_desktop(app:&AppHandle){
 // Compatibility for older callers: the base always stays compact.
 #[tauri::command]pub fn quick_resize(app:AppHandle,preset:Option<String>)->Result<(),String>{
  let _=preset;let w=app.get_webview_window("quick").ok_or("Socle indisponible")?;
- w.set_size(LogicalSize::new(crate::dock::BASE_W,crate::dock::BASE_H)).map_err(|e|e.to_string())
+ let (width,height)=crate::dock::base_size();
+ w.set_size(LogicalSize::new(width,height)).map_err(|e|e.to_string())
 }
 static QUIT:std::sync::LazyLock<std::sync::Mutex<Option<std::collections::HashSet<String>>>>=std::sync::LazyLock::new(||std::sync::Mutex::new(None));
 pub fn request_quit(app:&AppHandle){

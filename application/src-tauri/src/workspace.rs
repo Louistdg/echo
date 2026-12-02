@@ -46,16 +46,27 @@ pub struct Settings {
     pub shortcut_capture: String,
     pub always_on_top: bool,
     pub autostart: bool,
+    /// Écrire le brouillon provisoire directement dans le champ cible pendant la
+    /// parole. Désactivé par défaut : certains éditeurs refusent son remplacement.
+    pub field_preview: bool,
+    /// Boutons du petit socle en plus du micro, dans l'ordre canonique.
+    pub quick_tools: Vec<String>,
+    /// Échelle du petit socle : normal, grand ou tres-grand.
+    pub quick_size: String,
 }
+
+const QUICK_TOOLS: [&str; 4] = ["capture", "notes", "add", "settings"];
+const QUICK_SIZES: [&str; 3] = ["normal", "grand", "tres-grand"];
 
 impl Default for Settings {
     fn default() -> Self {
         Self { extra: BTreeMap::new(), version: 30, workspace: "donnees".into(), recent_workspaces: vec![], active_note: None,
             theme: "nuit-boreale".into(), large_controls: false, reduce_motion: false, theme_favorites: vec![], theme_intensity: 0.45, personal_words: vec![],
             quick_width: 680.0, quick_height: 360.0, quick_x: None, quick_y: None, python: default_python(), model: "small".into(), language: "fr".into(),
-            voice_mode: "toggle".into(), destination: "note".into(), keep_audio: false, vad_silence_ms: 600,
+            voice_mode: "toggle".into(), destination: "note".into(), keep_audio: false, vad_silence_ms: 850,
             input_device: None, shortcut_dictation: "Ctrl+Alt+Space".into(),
-            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false }
+            shortcut_capture: "Ctrl+Alt+S".into(), always_on_top: true, autostart: false, field_preview: false,
+            quick_tools: QUICK_TOOLS.map(String::from).to_vec(), quick_size: "normal".into() }
     }
 }
 
@@ -67,6 +78,28 @@ fn default_python() -> String {
         if installed.is_file() { return installed.to_string_lossy().into(); }
     }
     "python".into()
+}
+
+/// Interpréteur réellement lancé pour le moteur vocal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePython { pub command: String, pub bundled: bool }
+
+pub fn engine_python(configured: &str) -> EnginePython { resolve_engine_python(configured, &portable_root()) }
+
+/// Un réglage générique (« python ») ou un chemin devenu absent cède la place au
+/// Python embarqué du paquet portable (moteur/python) quand il existe : le Python
+/// du PATH n'a pas forcément les bibliothèques du moteur. Un choix explicite qui
+/// existe est respecté.
+fn resolve_engine_python(configured: &str, root: &Path) -> EnginePython {
+    let value = configured.trim();
+    let bundled = root.join("moteur").join("python").join("python.exe");
+    let generic = matches!(value.to_ascii_lowercase().as_str(), "" | "python" | "python3" | "python.exe");
+    let chosen = Path::new(value);
+    let missing = chosen.is_absolute() && !chosen.is_file();
+    if (generic || missing) && bundled.is_file() {
+        return EnginePython { command: bundled.to_string_lossy().into(), bundled: true };
+    }
+    EnginePython { command: value.into(), bundled: !generic && chosen == bundled }
 }
 
 pub fn portable_root() -> PathBuf {
@@ -145,7 +178,7 @@ pub fn settings_get() -> Result<Settings, String> { settings() }
 
 fn merge_settings_patch(current: &Settings, patch: &serde_json::Value) -> Result<Settings, String> {
     let mut json = serde_json::to_value(current).map_err(|e| e.to_string())?;
-    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart"];
+    let allowed = ["large_controls", "reduce_motion", "theme_favorites", "theme_intensity", "personal_words", "quick_width", "quick_height", "quick_x", "quick_y", "theme", "python", "model", "language", "voice_mode", "destination", "keep_audio", "vad_silence_ms", "input_device", "shortcut_dictation", "shortcut_capture", "always_on_top", "autostart", "field_preview", "quick_tools", "quick_size"];
     for (key, value) in patch.as_object().ok_or("Réglages invalides")? {
         if !allowed.contains(&key.as_str()) { return Err(format!("Réglage non reconnu : {key}")); }
         json[key] = value.clone();
@@ -153,6 +186,12 @@ fn merge_settings_patch(current: &Settings, patch: &serde_json::Value) -> Result
     let mut cfg: Settings = serde_json::from_value(json).map_err(|e| e.to_string())?;
     cfg.model = "small".into(); // Older clients cannot restore a degraded quality profile.
     if !["hold", "toggle", "handsfree"].contains(&cfg.voice_mode.as_str()) || !["note", "application"].contains(&cfg.destination.as_str()) { return Err("Mode de dictée invalide".into()); }
+    if cfg.quick_tools.iter().any(|t| !QUICK_TOOLS.contains(&t.as_str()))
+        || (1..cfg.quick_tools.len()).any(|i| cfg.quick_tools[..i].contains(&cfg.quick_tools[i])) {
+        return Err("Bouton du petit socle inconnu ou en double.".into());
+    }
+    cfg.quick_tools.sort_by_key(|t| QUICK_TOOLS.iter().position(|known| known == t));
+    if !QUICK_SIZES.contains(&cfg.quick_size.as_str()) { return Err("Taille du petit socle inconnue.".into()); }
     if !THEME_IDS.contains(&cfg.theme.as_str()) { return Err("Thème inconnu".into()); }
     if cfg.theme_favorites.len() > THEME_IDS.len() || cfg.theme_favorites.iter().any(|id| !THEME_IDS.contains(&id.as_str())) { return Err("Favori de thème inconnu".into()); }
     if !cfg.theme_intensity.is_finite() || !(0.0..=1.0).contains(&cfg.theme_intensity) { return Err("L’intensité doit être comprise entre 0 et 100 %.".into()); }
@@ -229,6 +268,10 @@ pub async fn settings_update(app: AppHandle, patch: serde_json::Value) -> Result
             Ok(next)
         })?;
         emit_settings(&saved);
+        if old.quick_tools != saved.quick_tools || old.quick_size != saved.quick_size {
+            // The setting is saved even if Windows refuses the resize; the next start applies it.
+            let _ = crate::dock::apply_base(&app, &saved);
+        }
         Ok(saved)
     }).await.map_err(|e| e.to_string())?
 }
@@ -502,10 +545,53 @@ mod tests {
     }
 
     #[test]
+    fn small_base_tools_and_size_are_chosen_and_validated() {
+        let all: Vec<String> = ["capture", "notes", "add", "settings"].map(String::from).to_vec();
+        let cfg = Settings::default();
+        assert_eq!(cfg.quick_tools, all);
+        assert_eq!(cfg.quick_size, "normal");
+        let existing: Settings = serde_json::from_value(serde_json::json!({"workspace":"donnees"})).unwrap();
+        assert_eq!((existing.quick_tools, existing.quick_size.as_str()), (all, "normal"));
+        let next = merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["settings","notes","capture"],"quick_size":"grand"})).unwrap();
+        assert_eq!(next.quick_tools, ["capture", "notes", "settings"].map(String::from).to_vec(), "canonical order");
+        assert_eq!(next.quick_size, "grand");
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":[]})).unwrap().quick_tools.is_empty());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["web"]})).is_err());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_tools":["notes","notes"]})).is_err());
+        assert!(merge_settings_patch(&cfg, &serde_json::json!({"quick_size":"geant"})).is_err());
+    }
+
+    #[test]
+    fn field_draft_preview_is_off_by_default_and_can_be_enabled() {
+        assert!(!Settings::default().field_preview);
+        let existing: Settings = serde_json::from_value(serde_json::json!({"workspace":"donnees","python":"python","voice_mode":"toggle"})).unwrap();
+        assert!(!existing.field_preview);
+        let enabled = merge_settings_patch(&existing, &serde_json::json!({"field_preview":true})).unwrap();
+        assert!(enabled.field_preview);
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["field_preview"], true);
+    }
+
+    #[test]
+    fn engine_python_prefers_the_bundled_runtime_over_a_generic_or_missing_choice() {
+        let r = root();
+        let bundled = r.join("moteur").join("python").join("python.exe");
+        assert_eq!(resolve_engine_python("python", &r), EnginePython { command: "python".into(), bundled: false });
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap(); fs::write(&bundled, b"").unwrap();
+        let expected = EnginePython { command: bundled.to_string_lossy().into(), bundled: true };
+        for generic in ["python", " Python3 ", "", "python.exe"] { assert_eq!(resolve_engine_python(generic, &r), expected, "{generic:?}"); }
+        assert_eq!(resolve_engine_python(&r.join("ancien/moteur/python/python.exe").to_string_lossy(), &r), expected);
+        let legacy = r.join("moteur/python/python.exe");
+        assert_eq!(resolve_engine_python(&legacy.to_string_lossy(), &r), EnginePython { command: legacy.to_string_lossy().into(), bundled: true });
+        let chosen = r.join("autre-python.exe"); fs::write(&chosen, b"").unwrap();
+        assert_eq!(resolve_engine_python(&chosen.to_string_lossy(), &r), EnginePython { command: chosen.to_string_lossy().into(), bundled: false });
+        assert_eq!(resolve_engine_python("py", &r), EnginePython { command: "py".into(), bundled: false });
+    }
+
+    #[test]
     fn single_voice_profile_normalizes_legacy_choice_and_preserves_preferences() {
         let mut old = Settings::default();
         assert_eq!(old.voice_mode, "toggle");
-        assert_eq!(old.vad_silence_ms, 600);
+        assert_eq!(old.vad_silence_ms, 850);
         old.model = "base".into();
         old.workspace = "existing-workspace".into();
         old.active_note = Some("existing.md".into());
