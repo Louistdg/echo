@@ -1,0 +1,2 @@
+# Tests du protocole et du VAD simule uniquement, pas le moteur de production.
+numpy>=2,<3
